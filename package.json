@@ -1,0 +1,17 @@
+{
+  "name": "qa-workbench-sfb2b-cw-tests",
+  "version": "1.0.0",
+  "description": "Playwright tests for the Camping World Small Fleet Portal, generated and run by QA Workbench (SFB2B)",
+  "private": true,
+  "scripts": {
+    "test": "playwright test",
+    "test:sfp": "playwright test tests/sfp/",
+    "test:examples": "playwright test tests/examples/",
+    "report": "playwright show-report"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.44.0",
+    "@types/node": "^20.0.0",
+    "typescript": "^5.4.0"
+  }
+}

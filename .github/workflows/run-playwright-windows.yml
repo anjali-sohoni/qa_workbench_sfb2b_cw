@@ -1,0 +1,424 @@
+name: Run Playwright Tests (Windows) - Small Fleet Portal
+
+# Windows counterpart of run-playwright.yml -- NEW, SEPARATE workflow file.
+# run-playwright.yml (Ubuntu/Xvfb) is left completely unchanged by this file.
+#
+# Triggered by the QA Workbench Lambda after pushing a spec file.
+# Always runs on the default branch (where the workflow file lives).
+# Fetches the exact spec commit via commit_sha input so test files are
+# always found regardless of branch state.
+#
+# Design note: a windows-latest GitHub-hosted runner already boots into a
+# real, full desktop session -- there is no Xvfb/openbox/tint2 fake-desktop
+# stack here (that whole category of complexity, and its failure modes,
+# simply doesn't exist on Windows). See
+# WINDOWS_RUNNER_AND_ORG_MIGRATION_ARCHITECTURE.md Part 1 for the full
+# step-by-step mapping this file implements.
+#
+# Recording fixed after the first SFB2B runs (empty session video, no taskbar):
+# graceful stop via stdin, 1 s fragments, remux to a normal MP4, 1920x1080 desktop.
+#
+# NOT YET SMOKE-TESTED. Per the lesson learned from the Ubuntu pipeline's own
+# black-screen saga (HEADED_MODE_AUDIT_RECORDING_ARCHITECTURE.md): a
+# plausible-sounding pipeline design still needs a real run to confirm the
+# desktop/recording is actually captured before this is trusted as the
+# default. Run this once manually (Actions tab -> this workflow -> Run
+# workflow) and inspect recordings/session-recording.mp4 before flipping
+# GITHUB_PW_WORKFLOW to it.
+on:
+  workflow_dispatch:
+    inputs:
+      story_id:
+        description: 'Story ID (e.g. US-0001) — used to label the report'
+        required: false
+        default: ''
+      actor:
+        description: 'Who triggered the run'
+        required: false
+        default: 'ci'
+      commit_sha:
+        description: 'Exact commit SHA containing the spec files (pushed by QA Workbench)'
+        required: false
+        default: ''
+      spec_paths:
+        description: 'Comma-separated spec file paths to run (e.g. tests/sfp/sfp/TC-0001-02.spec.ts)'
+        required: false
+        default: ''
+      project:
+        description: 'Project code (e.g. SFP) — used to filter runs in the dashboard'
+        required: false
+        default: ''
+
+permissions:
+  id-token: write   # required for AWS OIDC (configure-aws-credentials)
+  contents: read    # required for actions/checkout
+
+env:
+  # Same audit requirement as the Ubuntu pipeline: OS-level screen recording
+  # (real browser window + native taskbar clock), not just Playwright's own
+  # per-test screenshot/video. On Windows this is a real desktop session, so
+  # recording it is simpler -- no fake display to build first.
+  RECORDING_TZ: "Asia/Kolkata"        # IANA name, kept in sync with the Ubuntu workflow
+  RECORDING_TZ_WINDOWS: "India Standard Time"  # Windows tz id equivalent -- update both if this changes
+
+defaults:
+  run:
+    shell: bash   # GitHub's Windows runners default new steps to pwsh; every step below
+                   # is written as POSIX shell to stay a faithful, easy-to-diff port of
+                   # run-playwright.yml. Git Bash ships preinstalled on windows-latest.
+
+jobs:
+  playwright:
+    name: Playwright Tests (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout default branch (config + workflow lives here)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # need full history to fetch arbitrary commits
+
+      - name: Fetch spec files from the pushed commit
+        run: |
+          SHA="${{ github.event.inputs.commit_sha }}"
+          PATHS="${{ github.event.inputs.spec_paths }}"
+
+          if [ -z "$SHA" ]; then
+            echo "No commit_sha provided — using files already on this branch."
+          else
+            echo "Fetching spec commit $SHA..."
+            git fetch origin "$SHA" 2>/dev/null || git fetch --all
+            if [ -n "$PATHS" ]; then
+              echo "$PATHS" | tr ',' '\n' | while read -r p; do
+                p=$(echo "$p" | xargs)
+                if [ -n "$p" ]; then
+                  mkdir -p "$(dirname "$p")"
+                  git checkout "$SHA" -- "$p" 2>/dev/null && echo "  fetched: $p" || echo "  ⚠ could not fetch: $p"
+                fi
+              done
+            else
+              git checkout "$SHA" -- tests/ 2>/dev/null && echo "  fetched tests/ from $SHA" || echo "  ⚠ could not fetch tests/ from $SHA"
+            fi
+          fi
+
+          echo ""
+          echo "=== Spec files present ==="
+          find . -name "*.spec.ts" -not -path "*/node_modules/*" | sort || echo "(none found)"
+
+      - name: Debug -- print the playwright.config.ts actually live in this checkout
+        run: |
+          echo "=== playwright.config.ts as checked out for this run ==="
+          cat playwright.config.ts || echo "(no playwright.config.ts found at repo root!)"
+          echo "=== CI env var ==="
+          echo "CI=$CI"
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Install Playwright browsers (Chromium only)
+        run: npx playwright install chromium
+        # No --with-deps here: that flag installs Linux system packages via apt and is a
+        # no-op/unsupported on Windows -- Chromium's Windows build has no such runtime deps.
+
+      # ── Audit recording: real Windows desktop session, native local time ──
+      # No Xvfb/openbox/tint2 equivalent needed -- windows-latest already has a real,
+      # full desktop session for Chromium (headless:false in playwright.config.ts) to
+      # open a window in.
+      - name: Install recording dependencies (ffmpeg via choco)
+        run: choco install ffmpeg -y --no-progress
+
+      - name: Set native local time
+        run: |
+          echo "TZ=${RECORDING_TZ}" >> "$GITHUB_ENV"
+          powershell -NoProfile -Command "Set-TimeZone -Id '${RECORDING_TZ_WINDOWS}'" \
+            || echo "⚠ Set-TimeZone failed -- continuing with runner default timezone (non-fatal)"
+          powershell -NoProfile -Command "Get-TimeZone" || true
+
+      - name: Set screen resolution (1920x1080)
+        shell: pwsh
+        # Hosted Windows runners boot at 1024x768, smaller than the 1280x800 browser
+        # viewport, so the browser window ran off-screen and covered the taskbar.
+        # 1920x1080 fits the browser window and leaves the taskbar and clock visible.
+        run: |
+          try { Set-DisplayResolution -Width 1920 -Height 1080 -Force -ErrorAction Stop }
+          catch { Write-Warning "Set-DisplayResolution failed (non-fatal): $_" }
+          Add-Type -AssemblyName System.Windows.Forms
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          Write-Host "Desktop resolution: $($b.Width)x$($b.Height)"
+
+      - name: Start OS screen recording
+        run: |
+          mkdir -p recordings recordings/debug
+
+          # gdigrab records the whole Windows desktop (browser window + taskbar + clock).
+          #
+          # Why it is written this way (the first version produced an empty video):
+          #  * ffmpeg's stdin is fed from a file through `tail -f`, so the stop step can
+          #    end the recording cleanly by appending "q". ffmpeg then finalises the file.
+          #    (`$!` in Git Bash is an MSYS PID, not the Windows PID, so the old
+          #    taskkill //PID calls never reached ffmpeg.)
+          #  * Root cause of the empty video: ffmpeg kept encoded output in a 256 KB
+          #    buffer, and a mostly static desktop compresses so well that a short run
+          #    never filled it -- so the force-killed file held no video at all.
+          #    -flush_packets 1, -tune zerolatency, -g 30 and -frag_duration 1s now put
+          #    every second on disk as it is recorded (tested: a recording killed after
+          #    5 s keeps all 5 s).
+          #  * The stop step remuxes the fragmented file into a normal MP4 with a real
+          #    duration and seek index, which the dashboard's <video> player needs.
+          : > /tmp/ffmpeg.stdin
+          ( tail -f /tmp/ffmpeg.stdin | TZ="${RECORDING_TZ}" ffmpeg -hide_banner -y \
+              -f gdigrab -framerate 15 -draw_mouse 1 -i desktop \
+              -c:v libx264 -preset veryfast -tune zerolatency -pix_fmt yuv420p -g 30 \
+              -vf "scale=trunc(iw/2)*2:trunc(ih/2)*2" \
+              -movflags +frag_keyframe+empty_moov+default_base_moof -frag_duration 1000000 -flush_packets 1 \
+              recordings/session-raw.mp4 > recordings/debug/ffmpeg.log 2>&1 ) &
+          sleep 3
+          if tasklist //FI "IMAGENAME eq ffmpeg.exe" 2>/dev/null | grep -qi ffmpeg.exe; then
+            echo "Recording started"
+            touch /tmp/ffmpeg.running
+          else
+            echo "::warning::ffmpeg did not start -- no session recording for this run"
+            cat recordings/debug/ffmpeg.log || true
+          fi
+
+          # Diagnostic loop: log the chrome.exe process list every 15 s.
+          ( while [ -f /tmp/ffmpeg.running ]; do
+              { echo "=== $(date -Is) ==="
+                tasklist //FI "IMAGENAME eq chrome.exe" 2>&1 || echo "(tasklist failed)"
+              } >> recordings/debug/windows.log
+              sleep 15
+            done ) &
+
+      - name: Check the application under test
+        run: |
+          if [ -z "$SFP_BASE_URL" ]; then
+            echo "❌ Missing repository variable SFP_BASE_URL (the Small Fleet Portal URL)."
+            echo "Add it at: https://github.com/$GITHUB_REPOSITORY/settings/variables/actions"
+            exit 1
+          fi
+          case "$SFP_BASE_URL" in */) ;; *) SFP_BASE_URL="$SFP_BASE_URL/" ;; esac
+          echo "Target app: $SFP_BASE_URL"
+          curl -fsS -o /dev/null -w "app: HTTP %{http_code}\n" "$SFP_BASE_URL" || { echo "❌ $SFP_BASE_URL is not reachable"; exit 1; }
+          curl -fsS "${SFP_BASE_URL}qa/app-context.json" -o app-context.json && \
+            node -e "const c=require('./app-context.json'); console.log('source index v'+c.version, c.hash, c.verification.status)" || \
+            echo "⚠️ could not read ${SFP_BASE_URL}qa/app-context.json (tests still run)"
+        env:
+          SFP_BASE_URL: ${{ vars.SFP_BASE_URL || secrets.SFP_BASE_URL }}
+
+      - name: Run Playwright tests
+        id: run_tests
+        env:
+          SFP_BASE_URL: ${{ vars.SFP_BASE_URL || secrets.SFP_BASE_URL }}
+          DEBUG: "pw:browser"
+        # Reporters are defined in playwright.config.ts (list + json → test-results.json + html).
+        # Do NOT pass --reporter here — same reason as the Ubuntu workflow.
+        run: npx playwright test
+        continue-on-error: true   # upload report even on test failure
+
+      - name: Stop OS screen recording
+        if: always()
+        run: |
+          rm -f /tmp/ffmpeg.running
+          is_running() { tasklist //FI "IMAGENAME eq ffmpeg.exe" 2>/dev/null | grep -qi ffmpeg.exe; }
+          if is_running; then
+            # Graceful stop: "q" on stdin makes ffmpeg flush and close the file.
+            echo q >> /tmp/ffmpeg.stdin
+            for i in $(seq 1 20); do is_running || break; sleep 1; done
+            if is_running; then
+              echo "::warning::ffmpeg did not stop on 'q' -- force-stopping (the fragmented file stays playable)"
+              taskkill //F //IM ffmpeg.exe 2>/dev/null || true
+              sleep 2
+            fi
+          fi
+          taskkill //F //IM tail.exe 2>/dev/null || true
+
+          # Remux into a normal MP4 (real duration, seek index, thumbnail).
+          if [ -s recordings/session-raw.mp4 ]; then
+            if ffmpeg -hide_banner -y -i recordings/session-raw.mp4 -c copy -movflags +faststart \
+                 recordings/session-recording.mp4 >> recordings/debug/ffmpeg.log 2>&1; then
+              rm -f recordings/session-raw.mp4
+            else
+              echo "::warning::remux failed -- keeping the fragmented recording"
+              mv recordings/session-raw.mp4 recordings/session-recording.mp4
+            fi
+          fi
+
+          if [ -s recordings/session-recording.mp4 ]; then
+            echo "Session recording:"
+            ffprobe -v error -show_entries format=duration,size:stream=width,height \
+              -of default=noprint_wrappers=1 recordings/session-recording.mp4 || true
+          else
+            echo "::warning::no session recording was produced (see recordings/debug/ffmpeg.log)"
+            rm -f recordings/session-recording.mp4
+          fi
+          ls -la recordings/ recordings/debug/ 2>/dev/null || true
+
+      - name: Upload Playwright report to GitHub Actions
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: playwright-report-${{ github.event.inputs.story_id || github.run_id }}
+          path: |
+            playwright-report/
+            test-results/
+            recordings/
+          retention-days: 30
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        if: always()
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ secrets.AWS_REGION || 'us-east-1' }}
+        continue-on-error: true   # non-fatal if OIDC not configured
+
+      - name: Upload artifacts to S3
+        if: always()
+        env:
+          ARTIFACTS_BUCKET: ${{ secrets.ARTIFACTS_BUCKET }}
+        run: |
+          STORY="${{ github.event.inputs.story_id }}"
+          RUN_ID="${{ github.run_id }}"
+          S3_PREFIX="runs/${STORY}/${RUN_ID}"
+
+          if [ -z "$ARTIFACTS_BUCKET" ]; then
+            echo "ARTIFACTS_BUCKET secret not set — skipping S3 upload"
+            echo "S3_PREFIX=" >> "$GITHUB_ENV"
+          else
+            echo "Uploading artifacts to s3://${ARTIFACTS_BUCKET}/${S3_PREFIX}/"
+
+            if [ -d test-results ] && [ -n "$(ls -A test-results 2>/dev/null)" ]; then
+              aws s3 cp test-results/ "s3://${ARTIFACTS_BUCKET}/${S3_PREFIX}/test-results/" \
+                --recursive --quiet && echo "  ✅ test-results/ uploaded" \
+                || echo "  ⚠ test-results/ upload failed (non-fatal)"
+
+              # Content-Type fix for the per-test Playwright videos (.webm): the bulk
+              # --recursive copy above lets the AWS CLI guess Content-Type per file from
+              # Python's mimetypes module, which does not map .webm by default on this
+              # Windows runner -- files land in S3 tagged application/octet-stream, which
+              # the QA Workbench dashboard's <video> tag refuses to play inline (shows
+              # 0:00 duration, no thumbnail) even though the file itself is perfectly
+              # valid -- confirmed by the same file playing fine when opened directly
+              # from S3. Re-upload just the .webm files with the correct type explicitly.
+              find test-results -iname "*.webm" 2>/dev/null | while IFS= read -r f; do
+                rel="${f#test-results/}"
+                aws s3 cp "$f" "s3://${ARTIFACTS_BUCKET}/${S3_PREFIX}/test-results/${rel}" \
+                  --content-type video/webm --quiet \
+                  && echo "  ✅ ${rel} re-tagged as video/webm" \
+                  || echo "  ⚠ ${rel} content-type fix failed (non-fatal)"
+              done
+            fi
+
+            if [ -d playwright-report ] && [ -n "$(ls -A playwright-report 2>/dev/null)" ]; then
+              aws s3 cp playwright-report/ "s3://${ARTIFACTS_BUCKET}/${S3_PREFIX}/playwright-report/" \
+                --recursive --quiet && echo "  ✅ playwright-report/ uploaded" \
+                || echo "  ⚠ playwright-report/ upload failed (non-fatal)"
+            fi
+
+            if [ -f recordings/session-recording.mp4 ]; then
+              RECORDING_KEY="${S3_PREFIX}/session-recording.mp4"
+              RECORDING_SHA256=$(sha256sum recordings/session-recording.mp4 | awk '{print $1}')
+              aws s3 cp recordings/session-recording.mp4 "s3://${ARTIFACTS_BUCKET}/${RECORDING_KEY}" \
+                --content-type video/mp4 --quiet \
+                && echo "  ✅ session-recording.mp4 uploaded (sha256 ${RECORDING_SHA256})" \
+                || echo "  ⚠ session-recording.mp4 upload failed (non-fatal)"
+              echo "RECORDING_KEY=${RECORDING_KEY}" >> "$GITHUB_ENV"
+              echo "RECORDING_SHA256=${RECORDING_SHA256}" >> "$GITHUB_ENV"
+            else
+              echo "  (no session recording found -- continuing without one)"
+            fi
+
+            echo "S3_PREFIX=${S3_PREFIX}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Post results back to QA Workbench API
+        if: always()
+        env:
+          QA_API_URL: ${{ secrets.QA_WORKBENCH_API }}
+        run: |
+          STATUS="${{ steps.run_tests.outcome }}"
+          STORY="${{ github.event.inputs.story_id }}"
+          PROJECT="${{ github.event.inputs.project }}"
+          ACTOR="${{ github.event.inputs.actor }}"
+          RUN_ID="${{ github.run_id }}"
+          REPO="${{ github.repository }}"
+          SHA="${{ github.event.inputs.commit_sha }}"
+          S3_PREFIX="${{ env.S3_PREFIX }}"
+          RECORDING_KEY="${{ env.RECORDING_KEY }}"
+          RECORDING_SHA256="${{ env.RECORDING_SHA256 }}"
+
+          TESTS_JSON="[]"
+          SUMMARY_JSON='{"passed":0,"failed":0,"skipped":0,"duration":0}'
+
+          if [ -f test-results.json ]; then
+            TESTS_JSON=$(jq -c '[
+              .suites[]? as $top |
+              ($top.specs[]?, ($top.suites[]?.specs[]?)) |
+              select(. != null and has("title") and has("tests")) |
+              {
+                title: .title,
+                file: ($top.file // $top.title // ""),
+                ok: (.ok // false),
+                status: (if (.ok // false) then "passed" else "failed" end),
+                duration: ((.tests // []) | first? | (.results // []) | last? | .duration // 0),
+                error:    ((.tests // []) | first? | (.results // []) | last? | .errors[0]?.message // null),
+                attachments: [
+                  ((.tests // []) | first? | (.results // []) | last? | .attachments // [])[] |
+                  select(.path != null and .path != "") |
+                  { name: .name, contentType: (.contentType // ""), rel: (.path | gsub("\\\\"; "/") | split("test-results/") | last) }
+                ]
+              }
+            ]' test-results.json 2>/dev/null || echo "[]")
+
+            SUMMARY_JSON=$(jq -c '{
+              passed:   (.stats.expected   // 0),
+              failed:   (.stats.unexpected // 0),
+              skipped:  (.stats.skipped    // 0),
+              duration: (.stats.duration   // 0)
+            }' test-results.json 2>/dev/null || echo '{"passed":0,"failed":0,"skipped":0,"duration":0}')
+          fi
+
+          echo "Summary: $SUMMARY_JSON"
+          echo "Tests count: $(echo "$TESTS_JSON" | jq 'length' 2>/dev/null || echo '?')"
+
+          if [ -n "$QA_API_URL" ]; then
+            jq -n \
+              --arg  story_id    "$STORY" \
+              --arg  project     "$PROJECT" \
+              --arg  status      "$STATUS" \
+              --arg  run_id      "$RUN_ID" \
+              --arg  actor       "$ACTOR" \
+              --arg  repo        "$REPO" \
+              --arg  commit_sha  "$SHA" \
+              --arg  run_url     "https://github.com/$REPO/actions/runs/$RUN_ID" \
+              --arg  s3_prefix   "$S3_PREFIX" \
+              --arg  recording_key    "$RECORDING_KEY" \
+              --arg  recording_sha256 "$RECORDING_SHA256" \
+              --argjson summary  "$SUMMARY_JSON" \
+              --argjson tests    "$TESTS_JSON" \
+              '{
+                story_id:            $story_id,
+                project:             $project,
+                status:              $status,
+                run_id:              $run_id,
+                actor:               $actor,
+                repo:                $repo,
+                commit_sha:          $commit_sha,
+                run_url:             $run_url,
+                s3_artifacts_prefix: $s3_prefix,
+                summary:             $summary,
+                tests:               $tests
+              } + (if $recording_key != "" then {session_recording_key: $recording_key, session_recording_sha256: $recording_sha256} else {} end)' \
+            | curl -sf -X POST "$QA_API_URL/runs/report" \
+                -H "Content-Type: application/json" \
+                --data-binary @- \
+              || echo "[QA Workbench] API post failed (non-fatal)"
+          else
+            echo "[QA Workbench] QA_WORKBENCH_API secret not set — skipping report post"
+          fi
